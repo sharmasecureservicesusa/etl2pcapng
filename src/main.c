@@ -31,16 +31,685 @@ Issues:
 #include <strsafe.h>
 #include <winsock2.h>
 #include <netiodef.h>
-#include <pcapng.h>
-
-#define USAGE \
-"etl2pcapng <infile> <outfile>\n" \
-"Converts a packet capture from etl to pcapng format.\n"
 
 // Increment when adding features
-#define VERSION "1.8.0"
+#define VERSION "1.12.0"
+
+#define USAGE \
+"etl2pcapng version " VERSION "\n" \
+"   Converts a packet capture from etl to pcapng format.\n" \
+"Usage:\n" \
+"   etl2pcapng in.etl out.pcapng\n" \
+"   or\n" \
+"   etl2pcapng in.etl\n"
+
+// Default extension for output files
+#define DEFAULT_OUT_FILE_EXTENSION L".pcapng"
+
+// A write buffer to reduce the number of calls to WriteFile to improve performance.
+// BufferBytes is called each time that WriteFile would normally be called; then
+// at the end FlushBufferBytes is called once.
+
+#define WRITEBUF_SIZE 500000
+char WriteBuf[WRITEBUF_SIZE];
+unsigned long WriteBufNext = 0; // The offset of the next byte to be written into the buffer.
+
+BOOLEAN BufferBytes(HANDLE File, void* Buf, unsigned long BufSize)
+{
+    unsigned long CurSpace = WRITEBUF_SIZE - WriteBufNext;
+
+    if (BufSize > CurSpace && CurSpace < WRITEBUF_SIZE) {
+        // Flush write buffer to make space for the new bytes.
+        if (!WriteFile(File, WriteBuf, WriteBufNext, NULL, NULL)) {
+            return FALSE;
+        }
+        WriteBufNext = 0;
+        CurSpace = WRITEBUF_SIZE;
+    }
+
+    if (BufSize > CurSpace) {
+        // The buffer is empty and we still don't have enough space.
+        // Bypass the buffer and write directly to the file.
+        if (!WriteFile(File, Buf, BufSize, NULL, NULL)) {
+            return FALSE;
+        }
+    } else {
+        memcpy(WriteBuf + WriteBufNext, (char*)Buf, BufSize);
+        WriteBufNext += BufSize;
+    }
+
+    return TRUE;
+}
+
+BOOLEAN FlushBufferBytes(HANDLE File)
+{
+    if (!WriteFile(File, WriteBuf, WriteBufNext, NULL, NULL)) {
+        return FALSE;
+    }
+    WriteBufNext = 0;
+
+    return TRUE;
+}
+
+// Helpers for working with .pcapng files.
+// https://github.com/pcapng/pcapng
+
+#define PCAPNG_BLOCKTYPE_SECTION_HEADER  0x0a0d0d0a
+#define PCAPNG_BLOCKTYPE_INTERFACEDESC   0x00000001
+#define PCAPNG_BLOCKTYPE_ENHANCED_PACKET 0x00000006
+#define PCAPNG_BLOCKTYPE_SYSTEMDJOURNAL  0x00000009
+
+#define PCAPNG_OPTIONCODE_ENDOFOPT  0
+#define PCAPNG_OPTIONCODE_COMMENT   1
+#define PCAPNG_OPTIONCODE_EPB_FLAGS 2
+#define PCAPNG_OPTIONCODE_EPB_DROPCOUNT 4
+#define PCAPNG_OPTIONCODE_EPB_PACKETID 5
+#define PCAPNG_OPTIONCODE_EPB_VERDICT 7
+#define PCAPNG_OPTIONCODE_EPB_PROCESS 8
+#define PCAPNG_OPTIONCODE_IDB_IF_NAME 2
+#define PCAPNG_OPTIONCODE_IDB_IF_DESC 3
+#define PCAPNG_OPTIONCODE_IDB_IF_IPV4 4
+#define PCAPNG_OPTIONCODE_IDB_IF_IPV6 5
+#define PCAPNG_OPTIONCODE_IDB_IF_MAC 6
+
+#define PCAPNG_LINKTYPE_ETHERNET    1
+#define PCAPNG_LINKTYPE_RAW         101
+#define PCAPNG_LINKTYPE_IEEE802_11  105
+
+#define PCAPNG_VERDICTTYPE_XDP 2
+#define PCAPNG_VERDICT_XDP_DROP 1
+
+#define PCAPNG_SECTION_HEADER_MAGIC 0x1a2b3c4d // for byte order detection
+
+#define PAD_TO_32BIT(x) ((4 - ((x) & 3)) & 3)
+
+#define MAC_ADDRESS_LEN 6
+#define IPV4_ADDRESS_LEN 4
+#define IPV6_ADDRESS_LEN 16
+
+#include <pshpack1.h>
+struct PCAPNG_BLOCK_HEAD {
+    unsigned long Type;
+    unsigned long Length;
+};
+struct PCAPNG_SECTION_HEADER_BODY {
+    unsigned long  Magic; // endian detection (set this to PCAPNG_SECTION_HEADER_MAGIC)
+    unsigned short MajorVersion;
+    unsigned short MinorVersion;
+    long long      Length;
+};
+struct PCAPNG_INTERFACE_DESC_BODY {
+    unsigned short LinkType;
+    unsigned short Reserved;
+    unsigned long  SnapLen;
+};
+struct PCAPNG_ENHANCED_PACKET_BODY {
+    unsigned long InterfaceId;
+    unsigned long TimeStampHigh;
+    unsigned long TimeStampLow;
+    unsigned long CapturedLength; // excludes padding
+    unsigned long PacketLength;   // excludes padding
+};
+struct PCAPNG_BLOCK_OPTION_ENDOFOPT {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_ENDOFOPT
+    unsigned short Length;        // 0
+};
+struct PCAPNG_BLOCK_OPTION_EPB_FLAGS {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_EPB_FLAGS
+    unsigned short Length;        // 4
+    unsigned long  Value;
+};
+struct PCAPNG_BLOCK_OPTION_EPB_DROPCOUNT {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_EPB_DROPCOUNT
+    unsigned short Length;        // 8
+    unsigned long long Value;
+};
+struct PCAPNG_BLOCK_OPTION_EPB_PACKETID {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_EPB_PACKETID
+    unsigned short Length;        // 8
+    unsigned long long Value;
+};
+struct PCAPNG_BLOCK_OPTION_EPB_VERDICT {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_EPB_VERDICT
+    unsigned short Length;        // variable, type 2 (XDP) = length 9
+    unsigned char Type;           // XDP = 2
+    unsigned long long Value;     // XDP_DROP = 1
+    unsigned char Padding[3];  
+};
+struct PCAPNG_BLOCK_OPTION_EPB_PROCESS {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_EPB_PROCESS
+    unsigned short Length;        // 8
+    unsigned long ProcessId;
+    unsigned long ThreadId;
+};
+struct PCAPNG_BLOCK_OPTION_IDB_MAC {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_IDB_MAC
+    unsigned short Length;        // 6
+    unsigned char MacAddress[MAC_ADDRESS_LEN];
+    unsigned char padding[2];
+};
+struct PCAPNG_BLOCK_OPTION_IDB_IPV4 {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_IDB_IPV4
+    unsigned short Length;        // 8
+    unsigned char IpAddress[IPV4_ADDRESS_LEN];
+    unsigned char Subnet[IPV4_ADDRESS_LEN];
+};
+struct PCAPNG_BLOCK_OPTION_IDB_IPV6 {
+    unsigned short Code;          // PCAPNG_OPTIONCODE_IDB_IPV6
+    unsigned short Length;        // 17
+    unsigned char IpAddress[IPV6_ADDRESS_LEN];
+    unsigned char Prefix;
+    unsigned char padding[3];
+};
+
+struct PCAPNG_BLOCK_OPTION_VAR_LENGTH {
+    unsigned short Code;
+    unsigned short Length;
+};
+struct PCAPNG_BLOCK_TAIL {
+    unsigned long Length;         // Same as PCAPNG_BLOCK_HEAD.Length, for easier backward processing.
+};
+#include <poppack.h>
+
+struct PCAPNG_BLOCK_OPTION_ENDOFOPT EndOption = { .Code = PCAPNG_OPTIONCODE_ENDOFOPT, .Length = 0};
+
+inline int
+PcapNgWriteSectionHeader(
+    HANDLE File
+    )
+{
+    int Err = NO_ERROR;
+    struct PCAPNG_BLOCK_HEAD Head;
+    struct PCAPNG_SECTION_HEADER_BODY Body;
+    struct PCAPNG_BLOCK_TAIL Tail;
+    int TotalLength = sizeof(Head) + sizeof(Body) + sizeof(Tail);
+
+    Head.Type = PCAPNG_BLOCKTYPE_SECTION_HEADER;
+    Head.Length = TotalLength;
+    if (!BufferBytes(File, &Head, sizeof(Head))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    Body.Magic = PCAPNG_SECTION_HEADER_MAGIC;
+    Body.MajorVersion = 1;
+    Body.MinorVersion = 0;
+    Body.Length = -1;
+    if (!BufferBytes(File, &Body, sizeof(Body))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    Tail.Length = TotalLength;
+    if (!BufferBytes(File, &Tail, sizeof(Tail))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+Done:
+
+    return Err;
+}
+
+inline int
+PcapNgWriteInterfaceDesc(
+    HANDLE File,
+    short LinkType,
+    long SnapLen,
+    char* IfName,
+    unsigned short IfNameLength,
+    char* IfDesc,
+    unsigned short IfDescLength,
+    BYTE* MACAddress,
+    BYTE* IPv4Address,
+    BYTE* IPv6Address
+    )
+{
+    int Err = NO_ERROR;
+    struct PCAPNG_BLOCK_HEAD Head;
+    struct PCAPNG_INTERFACE_DESC_BODY Body;
+    struct PCAPNG_BLOCK_TAIL Tail;
+    struct PCAPNG_BLOCK_OPTION_VAR_LENGTH IfNameOpt;
+    struct PCAPNG_BLOCK_OPTION_VAR_LENGTH IfDescOpt;
+    struct PCAPNG_BLOCK_OPTION_IDB_MAC IfMacOpt;
+    struct PCAPNG_BLOCK_OPTION_IDB_IPV4 IfIPv4Opt;
+    struct PCAPNG_BLOCK_OPTION_IDB_IPV6 IfIPv6Opt;
+    char Pad[4] = { 0 };
+
+    int TotalLength = sizeof(Head) + sizeof(Body) + sizeof(Tail);
+
+    if (IfName != NULL && IfNameLength) {
+        IfNameOpt.Code = PCAPNG_OPTIONCODE_IDB_IF_NAME;
+        IfNameOpt.Length = IfNameLength;
+        TotalLength += sizeof(IfNameOpt) + IfNameLength + PAD_TO_32BIT(IfNameLength);
+    }
+
+    if (IfDesc != NULL && IfDescLength) {
+        IfDescOpt.Code = PCAPNG_OPTIONCODE_IDB_IF_DESC;
+        IfDescOpt.Length = IfDescLength;
+        TotalLength += sizeof(IfDescOpt) + IfDescLength + PAD_TO_32BIT(IfDescLength);
+    }
+    if (MACAddress != NULL) {
+        TotalLength += sizeof(IfMacOpt);
+    }
+    if (IPv4Address != NULL) {
+        TotalLength += sizeof(IfIPv4Opt);
+    }
+    if (IPv6Address != NULL) {
+        TotalLength += sizeof(IfIPv6Opt);
+    }
+
+    if (IfName != NULL || IfDesc != NULL) {
+        TotalLength += sizeof(EndOption);
+    }
+
+    Head.Type = PCAPNG_BLOCKTYPE_INTERFACEDESC;
+    Head.Length = TotalLength;
+    if (!BufferBytes(File, &Head, sizeof(Head))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    Body.LinkType = LinkType;
+    Body.Reserved = 0;
+    Body.SnapLen = SnapLen;
+    if (!BufferBytes(File, &Body, sizeof(Body))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    if (IfName != NULL && IfNameLength) {
+        if (!BufferBytes(File, &IfNameOpt, sizeof(IfNameOpt))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+
+        if (!BufferBytes(File, IfName, IfNameLength)) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+
+        if (PAD_TO_32BIT(IfNameLength) > 0) {
+            if (!BufferBytes(File, Pad, PAD_TO_32BIT(IfNameLength))) {
+                Err = GetLastError();
+                printf("WriteFile failed with %u\n", Err);
+                goto Done;
+            }
+        }
+    }
+
+    if (IfDesc != NULL && IfDescLength) {
+        if (!BufferBytes(File, &IfDescOpt, sizeof(IfDescOpt))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+
+        if (!BufferBytes(File, IfDesc, IfDescLength)) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+
+        if (PAD_TO_32BIT(IfDescLength) > 0) {
+            if (!BufferBytes(File, Pad, PAD_TO_32BIT(IfDescLength))) {
+                Err = GetLastError();
+                printf("WriteFile failed with %u\n", Err);
+                goto Done;
+            }
+        }
+    }
+
+    if (MACAddress != NULL) {
+        IfMacOpt.Code = PCAPNG_OPTIONCODE_IDB_IF_MAC;
+        IfMacOpt.Length = MAC_ADDRESS_LEN;
+        memcpy(IfMacOpt.MacAddress, MACAddress, MAC_ADDRESS_LEN);
+
+        if (!BufferBytes(File, &IfMacOpt, sizeof(IfMacOpt))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    if (IPv4Address != NULL) {
+        IfIPv4Opt.Code = PCAPNG_OPTIONCODE_IDB_IF_IPV4;
+        IfIPv4Opt.Length = IPV4_ADDRESS_LEN * 2;
+        memcpy(IfIPv4Opt.IpAddress, IPv4Address, IPV4_ADDRESS_LEN);
+        memset(IfIPv4Opt.Subnet, 0xFF, IPV4_ADDRESS_LEN); //255.255.255.255
+
+        if (!BufferBytes(File, &IfIPv4Opt, sizeof(IfIPv4Opt))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    if (IPv6Address != NULL) {
+        IfIPv6Opt.Code = PCAPNG_OPTIONCODE_IDB_IF_IPV6;
+        IfIPv6Opt.Length = IPV6_ADDRESS_LEN + 1;
+        memcpy(IfIPv6Opt.IpAddress, IPv6Address, IPV6_ADDRESS_LEN);
+        IfIPv6Opt.Prefix = 128;
+
+        if (!BufferBytes(File, &IfIPv6Opt, sizeof(IfIPv6Opt))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    if (!BufferBytes(File, &EndOption, sizeof(EndOption))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    Tail.Length = TotalLength;
+    if (!BufferBytes(File, &Tail, sizeof(Tail))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+Done:
+
+    return Err;
+}
+
+inline int
+PcapNgWriteCommentOption(
+    HANDLE File,
+    PCHAR CommentBuffer,
+    unsigned short CommentLength,
+    int CommentPadLength
+    )
+{
+    int Err = NO_ERROR;
+    struct PCAPNG_BLOCK_OPTION_VAR_LENGTH Comment;
+    char Pad[4] = { 0 };
+
+    Comment.Code = PCAPNG_OPTIONCODE_COMMENT;
+    Comment.Length = CommentLength;
+
+    if (!BufferBytes(File, &Comment, sizeof(Comment))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+    if (!BufferBytes(File, CommentBuffer, CommentLength)) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+    if (CommentPadLength > 0) {
+        if (!BufferBytes(File, Pad, CommentPadLength)) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+Done:
+
+    return Err;
+}
+
+
+inline int
+PcapNgWriteSystemdJournal(
+    HANDLE File,
+    const wchar_t* Body
+    )
+{
+    int Err = NO_ERROR;
+    struct PCAPNG_BLOCK_HEAD Head;
+    struct PCAPNG_BLOCK_TAIL Tail;
+    unsigned long WriteSize = 0;
+    char* Message = NULL;
+    int RequiredSize;
+
+    RequiredSize = WideCharToMultiByte(CP_UTF8,
+        0,
+        Body,
+        -1,
+        NULL,
+        0,
+        NULL,
+        NULL);
+
+    if (RequiredSize == 0) {
+        Err = GetLastError();
+        printf("WideCharToMultiByte failed to get size with %u\n", Err);
+        goto Done;
+    }
+
+    Message = (char*)malloc(RequiredSize);
+    if (Message == NULL) {
+        Err = ERROR_NOT_ENOUGH_MEMORY;
+        printf("malloc failed to allocate %d bytes\n", RequiredSize);
+        goto Done;
+    }
+
+    WriteSize = WideCharToMultiByte(CP_UTF8,
+        0,
+        Body,
+        -1,
+        Message,
+        RequiredSize,
+        NULL,
+        NULL);
+
+    if (WriteSize == 0) {
+        Err = GetLastError();
+        printf("WideCharToMultiByte failed with %u\n", Err);
+        goto Done;
+    }
+
+    WriteSize = (WriteSize + 3) & ~3;
+
+    int TotalLength = sizeof(Head) + WriteSize + sizeof(Tail);
+
+    Head.Type = PCAPNG_BLOCKTYPE_SYSTEMDJOURNAL;
+    Head.Length = TotalLength;
+    if (!BufferBytes(File, &Head, sizeof(Head))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    if (!BufferBytes(File, (void *)Message, WriteSize)) {
+         Err = GetLastError();
+         printf("WriteFile failed with %u\n", Err);
+         goto Done;
+    }
+
+    Tail.Length = TotalLength;
+    if (!BufferBytes(File, &Tail, sizeof(Tail))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+Done:
+    if (Message != NULL) {
+        free(Message);
+    }
+
+    return Err;
+}
+
+
+inline int
+PcapNgWriteEnhancedPacket(
+    HANDLE File,
+    char* FragBuf,
+    unsigned long FragLength,
+    unsigned long OrigFragLength,
+    long InterfaceId,
+    long IsSend,
+    long TimeStampHigh, // usec (unless if_tsresol is used)
+    long TimeStampLow,
+    char* Comment,
+    unsigned short CommentLength,
+    unsigned long ProcessId,
+    unsigned long ThreadId,
+    unsigned long long PktGroupId,
+    unsigned long Verdict
+    )
+{
+    int Err = NO_ERROR;
+    struct PCAPNG_BLOCK_HEAD Head;
+    struct PCAPNG_ENHANCED_PACKET_BODY Body;
+    struct PCAPNG_BLOCK_OPTION_EPB_FLAGS EpbFlagsOption;
+    struct PCAPNG_BLOCK_OPTION_EPB_PACKETID EpbPacketIdOption;
+    struct PCAPNG_BLOCK_OPTION_EPB_VERDICT EpbVerdictOption;
+    struct PCAPNG_BLOCK_OPTION_EPB_PROCESS EpbProcessIdOption;
+    struct PCAPNG_BLOCK_TAIL Tail;
+    char Pad[4] = {0};
+    BOOLEAN CommentProvided = (CommentLength > 0 && Comment != NULL);
+    int CommentPadLength = PAD_TO_32BIT(CommentLength);
+    int FragPadLength = PAD_TO_32BIT(sizeof(Body) + FragLength);
+    int TotalLength =
+        sizeof(Head) + sizeof(Body) + FragLength + FragPadLength +
+        sizeof(EpbFlagsOption) + sizeof(EndOption) + sizeof(Tail) +
+        (CommentProvided ?
+            sizeof(struct PCAPNG_BLOCK_OPTION_VAR_LENGTH) + CommentLength + CommentPadLength : 0);
+
+    if (ProcessId) {
+        TotalLength += sizeof(EpbProcessIdOption);
+    }
+
+    if (PktGroupId) {
+        TotalLength += sizeof(EpbPacketIdOption);
+    }
+
+    if (Verdict) {
+        TotalLength += sizeof(EpbVerdictOption);
+    }
+
+    Head.Type = PCAPNG_BLOCKTYPE_ENHANCED_PACKET;
+    Head.Length = TotalLength;
+    if (!BufferBytes(File, &Head, sizeof(Head))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    Body.InterfaceId = InterfaceId;
+    Body.TimeStampHigh = TimeStampHigh;
+    Body.TimeStampLow = TimeStampLow;
+    Body.PacketLength = OrigFragLength; // original length
+    Body.CapturedLength = FragLength; // truncated length
+    if (!BufferBytes(File, &Body, sizeof(Body))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+    if (!BufferBytes(File, FragBuf, FragLength)) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+    if (FragPadLength > 0) {
+        if (!BufferBytes(File, Pad, FragPadLength)) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    EpbFlagsOption.Code = PCAPNG_OPTIONCODE_EPB_FLAGS;
+    EpbFlagsOption.Length = 4;
+    EpbFlagsOption.Value = IsSend ? 2 : 1;
+    if (!BufferBytes(File, &EpbFlagsOption, sizeof(EpbFlagsOption))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    if (PktGroupId) {
+        EpbPacketIdOption.Code = PCAPNG_OPTIONCODE_EPB_PACKETID;
+        EpbPacketIdOption.Length = 8;
+        EpbPacketIdOption.Value = PktGroupId;
+        if (!BufferBytes(File, &EpbPacketIdOption, sizeof(EpbPacketIdOption))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    if (Verdict) {
+        EpbVerdictOption.Code = PCAPNG_OPTIONCODE_EPB_VERDICT;
+        EpbVerdictOption.Length = 9;
+        EpbVerdictOption.Type = PCAPNG_VERDICTTYPE_XDP;  //type=2 Linux_eBPF_XDP, not exact but the best fit for reporting a drop
+        EpbVerdictOption.Value = Verdict; 
+        EpbVerdictOption.Padding[0] = 0;
+        EpbVerdictOption.Padding[1] = 0;
+        EpbVerdictOption.Padding[2] = 0;
+        if (!BufferBytes(File, &EpbVerdictOption, sizeof(EpbVerdictOption))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    if (ProcessId) {
+        EpbProcessIdOption.Code = PCAPNG_OPTIONCODE_EPB_PROCESS;
+        EpbProcessIdOption.Length = 8;
+        EpbProcessIdOption.ProcessId = ProcessId;
+        EpbProcessIdOption.ThreadId = ThreadId;
+        if (!BufferBytes(File, &EpbProcessIdOption, sizeof(EpbProcessIdOption))) {
+            Err = GetLastError();
+            printf("WriteFile failed with %u\n", Err);
+            goto Done;
+        }
+    }
+
+    if (CommentProvided) {
+        Err = PcapNgWriteCommentOption(
+            File,
+            Comment,
+            CommentLength,
+            CommentPadLength);
+        if (Err != NO_ERROR) {
+            goto Done;
+        }
+    }
+
+    if (!BufferBytes(File, &EndOption, sizeof(EndOption))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    Tail.Length = TotalLength;
+    if (!BufferBytes(File, &Tail, sizeof(Tail))) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+Done:
+
+    return Err;
+}
+
+// End pcapng helpers.
 
 #define MAX_PACKET_SIZE 65535
+
+// 2 characters for each byte in the GUID structure{ ulong, ushort, ushort, uchar[8] }
+// 4 hypen characters '-'
+// Open / Close curly braces
+// Zero terminator.
+#define GUID_STR_SIZE ((sizeof(unsigned long) + sizeof(unsigned short) + sizeof(unsigned short) + 8) * 2 + 4 + 2 + 1)
 
 // From the ndiscap manifest
 #define KW_MEDIA_WIRELESS_WAN         0x200
@@ -53,6 +722,49 @@ Issues:
 #define tidPacketFragment            1001
 #define tidPacketMetadata            1002
 #define tidVMSwitchPacketFragment    1003
+#define tidRRasNdisWanSendPckts      5001
+#define tidRRasNdisWanRcvPckts       5002
+
+#define tidPktmonComponentDesc         20
+#define tidPktmonComponentProperty     30
+#define tidPktmonComponentGuid         40
+#define tidPktmonComponentIPv4Addr     65
+#define tidPktmonComponentIPv6Addr     66
+#define tidPktmonComponentHWAddr       70
+#define tidPktmonComponentVMSwitchName 73
+#define tidPktmonComponentEtherType    75
+#define tidPktmonComponentDropCounters 80
+#define tidPktmonComponentFlowCounters 90
+#define tidPktmonPacketFilter          100
+#define tidPktmonPacket                160
+#define tidPktmonPacketDrop            170
+
+// From: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/pktmonnpik/ns-pktmonnpik-pktmon_evt_stream_metadata
+// From: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/pktmonclntk/ns-pktmonclntk-pktmon_component_property
+#define PktmonPropertyComponentId       L"ComponentId"
+#define PktmonPropertyIpAddress         L"IpAddress"
+#define PktmonPropertyValue             L"Value"
+#define PktmonPropertyPktGroupId        L"PktGroupId"
+#define PktmonPropertyPacketType        L"PacketType"
+#define PktmonPropertyId                L"Id"
+#define PktmonPropertyName              L"Name"
+#define PktmonPropertyDescription       L"Description"
+#define PktmonPropertyPayload           L"Payload"
+#define PktmonPropertyLoggedPayloadSize L"LoggedPayloadSize"
+
+// From: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/pktmonnpik/ne-pktmonnpik-pktmon_packet_type
+#define PKTMONPAYLOADTYPE_UNKNOWN 0
+#define PKTMONPAYLOADTYPE_ETHERNET 1
+#define PKTMONPAYLOADTYPE_WIFI 2
+#define PKTMONPAYLOADTYPE_IP 3
+#define PKTMONPAYLOADTYPE_HTTP 4
+#define PKTMONPAYLOADTYPE_TCP 5
+#define PKTMONPAYLOADTYPE_UDP 6
+#define PKTMONPAYLOADTYPE_ARP 7
+#define PKTMONPAYLOADTYPE_ICMP 8
+#define PKTMONPAYLOADTYPE_ESP 9
+#define PKTMONPAYLOADTYPE_AH 10
+#define PKTMONPAYLOADTYPE_L4PAYLOAD 11 
 
 // From: https://docs.microsoft.com/en-us/windows-hardware/drivers/ddi/windot11/ns-windot11-dot11_extsta_recv_context
 #pragma pack(push,8)
@@ -144,11 +856,51 @@ typedef struct _VMSWITCH_PACKET_FRAGMENT {
     unsigned long RssHashValue;
 } VMSWITCH_PACKET_FRAGMENT, *PVMSWITCH_PACKET_FRAGMENT;
 
-BOOLEAN CurrentPacketIsVMSwitchPacketFragment = FALSE;
+typedef struct _RAS_NDIS_WAN_PACKET_FRAGMENT {
+    char RoutingDomainID[GUID_STR_SIZE];
+    char Username[256];
+    unsigned long InterfacePreHashValue;
+} RAS_NDIS_WAN_PACKET_FRAGMENT, *PRAS_NDIS_WAN_PACKET_FRAGMENT;
+
+typedef struct _RAS_INTERFACE_INFO {
+    char RoutingDomainID[GUID_STR_SIZE];
+    char Username[256];
+} RAS_INTERFACE_INFO, *PRAS_INTERFACE_INFO;
+
+typedef struct _PKTMON_PACKET {
+    unsigned long ComponentId;
+    short Type;
+    unsigned long long PktGroupId;
+} PKTMON_PACKET, *PPKTMON_PACKET;
+
+typedef struct _PKTMON_INTERFACE_INFO {
+    char* Name;
+    char* Description;
+    BOOLEAN HasMacAddress;
+    BOOLEAN HasIPv4Address;
+    BOOLEAN HasIPv6Address;
+    BYTE MacAddress[MAC_ADDRESS_LEN];
+    BYTE IPv4Address[IPV4_ADDRESS_LEN];
+    BYTE IPv6Address[IPV6_ADDRESS_LEN];
+} PKTMON_INTERFACE_INFO, *PPKTMON_INTERFACE_INFO;
+
+BOOLEAN CurrentPacketIsVMSwitch = FALSE;
 VMSWITCH_PACKET_FRAGMENT VMSwitchPacketFragment;
 
 const GUID NdisCapId = { // Microsoft-Windows-NDIS-PacketCapture {2ED6006E-4729-4609-B423-3EE7BCD678EF}
     0x2ed6006e, 0x4729, 0x4609, 0xb4, 0x23, 0x3e, 0xe7, 0xbc, 0xd6, 0x78, 0xef};
+
+BOOLEAN CurrentPacketIsRas = FALSE;
+RAS_NDIS_WAN_PACKET_FRAGMENT RasNdisWanPacketFragment;
+
+const GUID RasNdisWanCapId = { // Microsoft-Windows-Ras-NdisWanPacketCapture {D84521F7-2235-4237-A7C0-14E3A9676286}
+    0xd84521f7, 0x2235, 0x4237, 0xa7, 0xc0, 0x14, 0xe3, 0xa9, 0x67, 0x62, 0x86};
+
+const GUID PktMonId = { // Microsoft-Windows-PktMon
+    0x4d4f80d9, 0xc8bd, 0x4d73, 0xbb, 0x5b, 0x19, 0xc9, 0x04, 0x02, 0xc5, 0xac};
+
+BOOLEAN CurrentPacketIsPktmon = FALSE;
+PKTMON_PACKET PktmonPacket;
 
 struct INTERFACE {
     struct INTERFACE* Next;
@@ -160,6 +912,12 @@ struct INTERFACE {
 
     BOOLEAN IsVMNic;
     VMSWITCH_SOURCE_INFO VMNic;
+
+    BOOLEAN IsRas;
+    RAS_INTERFACE_INFO Ras;
+
+    BOOLEAN IsPktmon;
+    PKTMON_INTERFACE_INFO Pktmon;
 };
 
 #define IFACE_HT_SIZE 100
@@ -168,26 +926,47 @@ unsigned long NumInterfaces = 0;
 
 unsigned long HashInterface(unsigned long LowerIfIndex)
 {
-    if (CurrentPacketIsVMSwitchPacketFragment) {
-        return VMSwitchPacketFragment.SourcePortId * (VMSwitchPacketFragment.VlanId + 1);
+    unsigned long PreHash = 0;
+
+    if (CurrentPacketIsVMSwitch) {
+        PreHash = VMSwitchPacketFragment.SourcePortId * (VMSwitchPacketFragment.VlanId + 1);
+    } else if (CurrentPacketIsRas) {
+        PreHash = RasNdisWanPacketFragment.InterfacePreHashValue;
+        for (unsigned int i = 0; i < strlen(RasNdisWanPacketFragment.Username); i++) {
+            PreHash += RasNdisWanPacketFragment.Username[i] << i;
+        }
     } else {
-        return LowerIfIndex;
+        PreHash = LowerIfIndex;
     }
+    return PreHash % IFACE_HT_SIZE;
 }
 
 struct INTERFACE* GetInterface(unsigned long LowerIfIndex)
 {
-    struct INTERFACE* Iface = InterfaceHashTable[HashInterface(LowerIfIndex) % IFACE_HT_SIZE];
+    struct INTERFACE* Iface = InterfaceHashTable[HashInterface(LowerIfIndex)];
     while (Iface != NULL) {
-        if (CurrentPacketIsVMSwitchPacketFragment) {
+        if (CurrentPacketIsVMSwitch) {
             if (Iface->IsVMNic &&
                 Iface->LowerIfIndex == LowerIfIndex &&
                 Iface->VlanId == VMSwitchPacketFragment.VlanId &&
                 Iface->VMNic.SourcePortId == VMSwitchPacketFragment.SourcePortId) {
                 return Iface;
             }
+        } else if (CurrentPacketIsRas) {
+            if (Iface->IsRas &&
+                Iface->LowerIfIndex == LowerIfIndex &&
+                strcmp(Iface->Ras.RoutingDomainID, RasNdisWanPacketFragment.RoutingDomainID) == 0 &&
+                strcmp(Iface->Ras.Username, RasNdisWanPacketFragment.Username) == 0) {
+                return Iface;
+            }
+        } else if (CurrentPacketIsPktmon) {
+            if (Iface->IsPktmon &&
+                Iface->LowerIfIndex == PktmonPacket.ComponentId &&
+                Iface->Type == PktmonPacket.Type) {
+                return Iface;
+            }
         } else {
-            if (!Iface->IsVMNic && Iface->LowerIfIndex == LowerIfIndex && Iface->VlanId == 0) {
+            if (!Iface->IsVMNic && !Iface->IsRas && Iface->LowerIfIndex == LowerIfIndex) {
                 return Iface;
             }
         }
@@ -198,7 +977,6 @@ struct INTERFACE* GetInterface(unsigned long LowerIfIndex)
 
 void AddInterface(PEVENT_RECORD ev, unsigned long LowerIfIndex, unsigned long MiniportIfIndex, short Type)
 {
-    struct INTERFACE** Iface = &InterfaceHashTable[HashInterface(LowerIfIndex) % IFACE_HT_SIZE];
     struct INTERFACE* NewIface = malloc(sizeof(struct INTERFACE));
     if (NewIface == NULL) {
         printf("out of memory\n");
@@ -210,19 +988,23 @@ void AddInterface(PEVENT_RECORD ev, unsigned long LowerIfIndex, unsigned long Mi
     NewIface->Type = Type;
     NewIface->VlanId = 0;
     NewIface->IsVMNic = FALSE;
+    NewIface->IsRas = FALSE;
 
-    if (CurrentPacketIsVMSwitchPacketFragment) {
+    wchar_t Buffer[8192];
+    PROPERTY_DATA_DESCRIPTOR Desc;
+    int Err;
+    ULONG ParamNameSize = 0;
 
+    if (CurrentPacketIsRas) {
+        NewIface->IsRas = TRUE;
+        memcpy(NewIface->Ras.RoutingDomainID, RasNdisWanPacketFragment.RoutingDomainID, GUID_STR_SIZE);
+        memcpy(NewIface->Ras.Username, RasNdisWanPacketFragment.Username, sizeof(RasNdisWanPacketFragment.Username));
+    } else if (CurrentPacketIsVMSwitch) {
         NewIface->IsVMNic = TRUE;
-
-        wchar_t Buffer[8192];
-        PROPERTY_DATA_DESCRIPTOR Desc;
-        int Err;
 
         // SourceNicName
         Desc.PropertyName = (unsigned long long)(L"SourceNicName");
         Desc.ArrayIndex = ULONG_MAX;
-        ULONG ParamNameSize = 0;
         (void)TdhGetPropertySize(ev, 0, NULL, 1, &Desc, &ParamNameSize);
         NewIface->VMNic.SourceNicName = malloc((ParamNameSize / sizeof(wchar_t)) + 1);
         if (NewIface->VMNic.SourceNicName == NULL) {
@@ -295,10 +1077,18 @@ void AddInterface(PEVENT_RECORD ev, unsigned long LowerIfIndex, unsigned long Mi
 
         NewIface->VMNic.SourcePortId = VMSwitchPacketFragment.SourcePortId;
         NewIface->VlanId = VMSwitchPacketFragment.VlanId;
+    } else if (CurrentPacketIsPktmon) {
+        NewIface->IsPktmon = TRUE;
+        NewIface->Pktmon.Name = NULL;
+        NewIface->Pktmon.Description = NULL;
+        NewIface->Pktmon.HasIPv4Address = FALSE;
+        NewIface->Pktmon.HasIPv6Address = FALSE;
+        NewIface->Pktmon.HasMacAddress = FALSE;
+
     }
 
+    struct INTERFACE** Iface = &InterfaceHashTable[HashInterface(LowerIfIndex)];
     NewIface->Next = *Iface;
-
     *Iface = NewIface;
     NumInterfaces++;
 }
@@ -349,6 +1139,9 @@ void WriteInterfaces()
     size_t IfNameLength = 0;
     char IfDesc[IF_STRING_MAX_SIZE];
     size_t IfDescLength = 0;
+    BYTE *MACAddress = NULL;
+    BYTE *IPv4Address = NULL;
+    BYTE *IPv6Address = NULL;
 
     InterfaceArray = (struct INTERFACE**)malloc(NumInterfaces * sizeof(struct INTERFACE*));
     if (InterfaceArray == NULL) {
@@ -372,53 +1165,93 @@ void WriteInterfaces()
         memset(IfDesc, 0, sizeof(IfDesc));
         IfDescLength = 0;
         IfNameLength = 0;
+        MACAddress = NULL;
+        IPv4Address = NULL;
+        IPv6Address = NULL;
 
-        switch (Interface->Type) {
-        case PCAPNG_LINKTYPE_ETHERNET:
-            if (Interface->IsVMNic) {
-                printf("IF: medium=vNIC-%s\tID=%u\tIfIndex=%u\tVlanID=%i",
-                    Interface->VMNic.SourceNicType,
-                    Interface->PcapNgIfIndex,
-                    Interface->LowerIfIndex,
-                    Interface->VlanId
-                );
-                StringCchPrintfA(
-                    IfName,
-                    IF_STRING_MAX_SIZE,
-                    "vNIC:%s:%s:%lu:%i",
-                    Interface->VMNic.SourceNicType,
-                    Interface->VMNic.SourcePortName,
-                    Interface->LowerIfIndex,
-                    Interface->VlanId
-                );
-            } else {
-                printf("IF: medium=eth\t\t\tID=%u\tIfIndex=%u\tVlanID=%i", Interface->PcapNgIfIndex, Interface->LowerIfIndex, Interface->VlanId);
-                StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "eth:%lu:%i", Interface->LowerIfIndex, Interface->VlanId);
+        if (Interface->IsPktmon) {
+            printf("IF: %s, %s\n", Interface->Pktmon.Name ? Interface->Pktmon.Name : "", Interface->Pktmon.Description ? Interface->Pktmon.Description : "");
+            StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "%s", Interface->Pktmon.Name ? Interface->Pktmon.Name : "");
+            StringCchLengthA(IfName, IF_STRING_MAX_SIZE, &IfNameLength);
+
+            StringCchPrintfA(IfDesc, IF_STRING_MAX_SIZE, "%s", Interface->Pktmon.Description ? Interface->Pktmon.Description : "");
+            StringCchLengthA(IfDesc, IF_STRING_MAX_SIZE, &IfDescLength);
+
+            if (Interface->Pktmon.HasMacAddress) {
+                MACAddress = Interface->Pktmon.MacAddress;
             }
-            break;
-        case PCAPNG_LINKTYPE_IEEE802_11:
-            printf("IF: medium=wifi\t\t\tID=%u\tIfIndex=%u", Interface->PcapNgIfIndex, Interface->LowerIfIndex);
-            StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "wifi:%lu", Interface->LowerIfIndex);
-            break;
-        case PCAPNG_LINKTYPE_RAW:
-            printf("IF: medium=mbb\t\t\tID=%u\tIfIndex=%u", Interface->PcapNgIfIndex, Interface->LowerIfIndex);
-            StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "mbb:%lu", Interface->LowerIfIndex);
-            break;
-        }
-        StringCchLengthA(IfName, IF_STRING_MAX_SIZE, &IfNameLength);
 
-        if (Interface->LowerIfIndex != Interface->MiniportIfIndex) {
-            printf("\t(LWF over IfIndex %u)", Interface->MiniportIfIndex);
-            StringCchPrintfA(IfDesc, IF_STRING_MAX_SIZE, "LWF over IfIndex %lu", Interface->MiniportIfIndex);
-            StringCchLengthA(IfDesc, IF_STRING_MAX_SIZE, &IfDescLength);
-        }
+            if (Interface->Pktmon.HasIPv4Address) {
+                IPv4Address = Interface->Pktmon.IPv4Address;
+            }
 
-        if (Interface->VlanId != 0) {
-            StringCchPrintfA(IfDesc+IfDescLength, IF_STRING_MAX_SIZE, " VlanID=%i ", Interface->VlanId);
-            StringCchLengthA(IfDesc, IF_STRING_MAX_SIZE, &IfDescLength);
-        }
+            if (Interface->Pktmon.HasIPv6Address) {
+                IPv6Address = Interface->Pktmon.IPv6Address;
+            }
 
-        printf("\n");
+        } else {
+            switch (Interface->Type) {
+            case PCAPNG_LINKTYPE_ETHERNET:
+                if (Interface->IsVMNic) {
+                    printf("IF: medium=vNIC-%s\tID=%u\tIfIndex=%u\tVlanID=%i",
+                        Interface->VMNic.SourceNicType,
+                        Interface->PcapNgIfIndex,
+                        Interface->LowerIfIndex,
+                        Interface->VlanId
+                    );
+                    StringCchPrintfA(
+                        IfName,
+                        IF_STRING_MAX_SIZE,
+                        "vNIC:%s:%s:%lu:%i",
+                        Interface->VMNic.SourceNicType,
+                        Interface->VMNic.SourcePortName,
+                        Interface->LowerIfIndex,
+                        Interface->VlanId
+                    );
+                } else if (Interface->IsRas) {
+                    printf("IF: medium=Rras-tunnel\t\tID=%u\tIfIndex=%u\tRoutingDomainId=%s\tUsername=%s",
+                        Interface->PcapNgIfIndex,
+                        Interface->LowerIfIndex,
+                        Interface->Ras.RoutingDomainID,
+                        Interface->Ras.Username
+                    );
+                    StringCchPrintfA(
+                        IfName,
+                        IF_STRING_MAX_SIZE,
+                        "Rras:%u:%s:%s",
+                        Interface->LowerIfIndex,
+                        Interface->Ras.RoutingDomainID,
+                        Interface->Ras.Username
+                    );
+                } else {
+                    printf("IF: medium=eth\t\t\tID=%u\tIfIndex=%u\tVlanID=%i", Interface->PcapNgIfIndex, Interface->LowerIfIndex, Interface->VlanId);
+                    StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "eth:%lu:%i", Interface->LowerIfIndex, Interface->VlanId);
+                }
+                break;
+            case PCAPNG_LINKTYPE_IEEE802_11:
+                printf("IF: medium=wifi\t\t\tID=%u\tIfIndex=%u", Interface->PcapNgIfIndex, Interface->LowerIfIndex);
+                StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "wifi:%lu", Interface->LowerIfIndex);
+                break;
+            case PCAPNG_LINKTYPE_RAW:
+                printf("IF: medium=mbb\t\t\tID=%u\tIfIndex=%u", Interface->PcapNgIfIndex, Interface->LowerIfIndex);
+                StringCchPrintfA(IfName, IF_STRING_MAX_SIZE, "mbb:%lu", Interface->LowerIfIndex);
+                break;
+            }
+            StringCchLengthA(IfName, IF_STRING_MAX_SIZE, &IfNameLength);
+
+            if (Interface->LowerIfIndex != Interface->MiniportIfIndex) {
+                printf("\t(LWF over IfIndex %u)", Interface->MiniportIfIndex);
+                StringCchPrintfA(IfDesc, IF_STRING_MAX_SIZE, "LWF over IfIndex %lu", Interface->MiniportIfIndex);
+                StringCchLengthA(IfDesc, IF_STRING_MAX_SIZE, &IfDescLength);
+            }
+
+            if (Interface->VlanId != 0) {
+                StringCchPrintfA(IfDesc+IfDescLength, IF_STRING_MAX_SIZE, " VlanID=%i ", Interface->VlanId);
+                StringCchLengthA(IfDesc, IF_STRING_MAX_SIZE, &IfDescLength);
+            }
+
+            printf("\n");
+        }
 
         PcapNgWriteInterfaceDesc(
             OutFile,
@@ -427,10 +1260,72 @@ void WriteInterfaces()
             IfName,
             (unsigned short)IfNameLength,
             IfDescLength != 0 ? IfDesc : NULL,
-            (unsigned short)IfDescLength);
+            (unsigned short)IfDescLength,
+            MACAddress,
+            IPv4Address,
+            IPv6Address
+        );
     }
 
     free(InterfaceArray);
+}
+
+void ParseRasNdisWanPacketFragment(PEVENT_RECORD ev)
+{
+    // Parse the current RasNdisWan packet event for use elsewhere.
+    // NB: Here we only do per-packet parsing. For any event fields that only need to be
+    // parsed once and written into an INTERFACE, we do the parsing in AddInterface.
+    ULONG Err;
+    wchar_t Buffer[256];
+    PROPERTY_DATA_DESCRIPTOR Desc;
+    ULONG ParamNameSize = 0;
+    // RoutingDomainID
+    Desc.PropertyName = (unsigned long long)(L"RoutingDomainID");
+    Desc.ArrayIndex = ULONG_MAX;
+    (void)TdhGetPropertySize(ev, 0, NULL, 1, &Desc, &ParamNameSize);
+    if ((ParamNameSize / sizeof(wchar_t)) != GUID_STR_SIZE) {
+        printf("error decoding Microsoft-Windows-Ras-NdisWanPacketCapture: TdhGetPropertySize returns an unexpected RoutingDomainID size\n");
+        return;
+    }
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(Buffer), (PBYTE)Buffer);
+    if (Err != NO_ERROR) {
+        Buffer[0] = L'\0';
+    }
+    Buffer[ParamNameSize / sizeof(wchar_t) + 1] = L'\0';
+    WideCharToMultiByte(CP_ACP,
+        0,
+        Buffer,
+        -1,
+        RasNdisWanPacketFragment.RoutingDomainID,
+        ParamNameSize / sizeof(wchar_t) + 1,
+        NULL,
+        NULL);
+    RasNdisWanPacketFragment.RoutingDomainID[wcslen(Buffer)] = '\0';
+
+    // Username
+    Desc.PropertyName = (unsigned long long)(L"RRASUserName");
+    Desc.ArrayIndex = ULONG_MAX;
+    (void)TdhGetPropertySize(ev, 0, NULL, 1, &Desc, &ParamNameSize);
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(Buffer), (PBYTE)Buffer);
+    if (Err != NO_ERROR) {
+        Buffer[0] = L'\0';
+    }
+    Buffer[ParamNameSize / sizeof(wchar_t) + 1] = L'\0';
+    WideCharToMultiByte(CP_ACP,
+        0,
+        Buffer,
+        -1,
+        RasNdisWanPacketFragment.Username,
+        ParamNameSize / sizeof(wchar_t) + 1,
+        NULL,
+        NULL);
+    RasNdisWanPacketFragment.Username[wcslen(Buffer)] = '\0';
+
+    // Compute InterfacePreHashValue using the last part of RoutingDomainID.
+    char LastPartOfGuid[9];
+    memcpy(&LastPartOfGuid, &RasNdisWanPacketFragment.RoutingDomainID[29], sizeof(LastPartOfGuid));
+    LastPartOfGuid[8] = '\0';
+    RasNdisWanPacketFragment.InterfacePreHashValue = strtoul(LastPartOfGuid, NULL, 16);
 }
 
 void ParseVmSwitchPacketFragment(PEVENT_RECORD ev)
@@ -490,11 +1385,488 @@ void ParseVmSwitchPacketFragment(PEVENT_RECORD ev)
     }
 }
 
+void ParsePktmonComponentIPv4Address(PEVENT_RECORD ev)
+{
+    int Err;
+    unsigned long LowerIfIndex = NET_IFINDEX_UNSPECIFIED;
+    unsigned long IpAddress = 0;
+    PROPERTY_DATA_DESCRIPTOR Desc;
+ 
+    struct INTERFACE* Iface;
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyComponentId;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(LowerIfIndex), (PBYTE)&LowerIfIndex);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty Pktmon/Id failed with %u\n", Err);
+        return;
+    }
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyIpAddress;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(IpAddress), (PBYTE)&IpAddress);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty IpAddress failed with %u\n", Err);
+        return;
+    }
+
+    Iface = InterfaceHashTable[HashInterface(LowerIfIndex)];
+
+    while (Iface != NULL) {
+        if (Iface->IsPktmon && Iface->LowerIfIndex == LowerIfIndex) {
+            Iface->Pktmon.HasIPv4Address = TRUE;
+            memcpy(Iface->Pktmon.IPv4Address, &IpAddress, 4); 
+        }
+        Iface = Iface->Next;
+    }
+}
+
+void ParsePktmonComponentIPv6Address(PEVENT_RECORD ev)
+{
+    int Err;
+    unsigned long LowerIfIndex = NET_IFINDEX_UNSPECIFIED;
+    BYTE IpAddress[IPV6_ADDRESS_LEN];
+    PROPERTY_DATA_DESCRIPTOR Desc;
+ 
+    struct INTERFACE* Iface;
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyComponentId;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(LowerIfIndex), (PBYTE)&LowerIfIndex);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty Pktmon/Id failed with %u\n", Err);
+        return;
+    }
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyIpAddress;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(IpAddress), (PBYTE)&IpAddress);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty IpAddress failed with %u\n", Err);
+        return;
+    }
+
+    Iface = InterfaceHashTable[HashInterface(LowerIfIndex)];
+
+    while (Iface != NULL) {
+        if (Iface->IsPktmon && Iface->LowerIfIndex == LowerIfIndex) {
+            Iface->Pktmon.HasIPv6Address = TRUE;
+            memcpy(Iface->Pktmon.IPv6Address, &IpAddress, IPV6_ADDRESS_LEN); 
+        }
+        Iface = Iface->Next;
+    }
+}
+
+void ParsePktmonComponentMacAddress(PEVENT_RECORD ev)
+{
+    int Err;
+    unsigned long LowerIfIndex = NET_IFINDEX_UNSPECIFIED;
+    BYTE MacAddress[MAC_ADDRESS_LEN];
+    PROPERTY_DATA_DESCRIPTOR Desc;
+ 
+    struct INTERFACE* Iface;
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyComponentId;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(LowerIfIndex), (PBYTE)&LowerIfIndex);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty ComponentId failed with %u\n", Err);
+        return;
+    }
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyValue;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(MacAddress), (PBYTE)&MacAddress);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty MacAddress failed with %u\n", Err);
+        return;
+    }
+
+    Iface = InterfaceHashTable[HashInterface(LowerIfIndex)];
+
+    while (Iface != NULL) {
+        if (Iface->IsPktmon && Iface->LowerIfIndex == LowerIfIndex) {
+            Iface->Pktmon.HasMacAddress = TRUE;
+            memcpy(Iface->Pktmon.MacAddress, &MacAddress, MAC_ADDRESS_LEN); 
+        }
+        Iface = Iface->Next;
+    }
+}
+
+
+void ParsePktmonComponent(PEVENT_RECORD ev)
+{
+    int Err;
+    unsigned long LowerIfIndex = NET_IFINDEX_UNSPECIFIED;
+    PROPERTY_DATA_DESCRIPTOR Desc;
+ 
+    ULONG ParamNameSize = 0;
+    ULONG ParamDescriptionSize = 0;
+    ULONG WriteSize = 0;
+    wchar_t* NameBuffer = NULL;
+    wchar_t* DescriptionBuffer = NULL;
+    struct INTERFACE* Iface;
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyId;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(LowerIfIndex), (PBYTE)&LowerIfIndex);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty Pktmon/Id failed with %u\n", Err);
+        return;
+    }
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyName;
+    Desc.ArrayIndex = ULONG_MAX;
+    (void)TdhGetPropertySize(ev, 0, NULL, 1, &Desc, &ParamNameSize);
+    NameBuffer = malloc(ParamNameSize + 1);
+    if (NameBuffer != NULL) {
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, ParamNameSize, (PBYTE)NameBuffer);
+
+        if (Err != NO_ERROR) {
+            NameBuffer[0] = L'\0';
+        } else {
+            NameBuffer[ParamNameSize / sizeof(wchar_t)] = L'\0';
+        }
+    } else {
+        
+    }
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyDescription;
+    Desc.ArrayIndex = ULONG_MAX;
+    (void)TdhGetPropertySize(ev, 0, NULL, 1, &Desc, &ParamDescriptionSize);
+
+    DescriptionBuffer = malloc(ParamDescriptionSize + 1);
+    if (DescriptionBuffer != NULL) {
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, ParamDescriptionSize, (PBYTE)DescriptionBuffer);
+    
+        if (Err != NO_ERROR) {
+            DescriptionBuffer[0] = L'\0';
+        } else {
+            DescriptionBuffer[ParamDescriptionSize / sizeof(wchar_t)] = L'\0';
+        }
+    }
+
+    Iface = InterfaceHashTable[HashInterface(LowerIfIndex)];
+
+    while (Iface != NULL) {
+        if (Iface->IsPktmon && Iface->LowerIfIndex == LowerIfIndex) {
+            if (NameBuffer != NULL && wcslen(NameBuffer)) {
+
+                int NameRequiredSize = WideCharToMultiByte(CP_UTF8, 0, NameBuffer, -1, NULL, 0, NULL, NULL);
+                if (NameRequiredSize > 0) {
+                    if (Iface->Pktmon.Name != NULL) {
+                        free(Iface->Pktmon.Name);
+                    }
+                    
+                    Iface->Pktmon.Name = malloc(NameRequiredSize);
+                    if (Iface->Pktmon.Name != NULL) {
+                        WriteSize = WideCharToMultiByte(CP_UTF8,
+                            0,
+                            NameBuffer,
+                            -1,
+                            Iface->Pktmon.Name,
+                            NameRequiredSize,
+                            NULL,
+                            NULL);
+                        if (WriteSize == 0) {
+                            free(Iface->Pktmon.Name);
+                            Iface->Pktmon.Name = NULL;
+                        }
+                    }
+                }
+            }
+            if (DescriptionBuffer != NULL && wcslen(DescriptionBuffer)) {
+                int DescriptionRequiredSize = WideCharToMultiByte(CP_UTF8, 0, DescriptionBuffer, -1, NULL, 0, NULL, NULL);
+                if (DescriptionRequiredSize > 0) {
+                    if (Iface->Pktmon.Description != NULL) {
+                        free(Iface->Pktmon.Description);
+                    }
+                    
+                    Iface->Pktmon.Description = malloc(DescriptionRequiredSize);
+                    if (Iface->Pktmon.Description != NULL) {
+                        WriteSize = WideCharToMultiByte(CP_UTF8,
+                            0,
+                            DescriptionBuffer,
+                            -1,
+                            Iface->Pktmon.Description,
+                            DescriptionRequiredSize,
+                            NULL,
+                            NULL);
+                        if (WriteSize == 0) {
+                            free(Iface->Pktmon.Description);
+                            Iface->Pktmon.Description = NULL;
+                        }
+                    }
+                }
+            }
+        }
+        Iface = Iface->Next;
+    }
+
+    if (NameBuffer != NULL) {
+        free(NameBuffer);
+    }
+    if (DescriptionBuffer != NULL) {
+        free(DescriptionBuffer);
+    }
+}
+
+void ParsePktmonPacketFragment(PEVENT_RECORD ev)
+{
+    PROPERTY_DATA_DESCRIPTOR Desc;
+    int Err;
+    unsigned long PacketType = 0;
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyComponentId;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(PktmonPacket.ComponentId), (PBYTE)&PktmonPacket.ComponentId);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty Pktmon/ComponentId failed with %u\n", Err);
+        return;
+    }
+
+    Desc.PropertyName = (unsigned long long) PktmonPropertyPktGroupId;
+    Desc.ArrayIndex = ULLONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(PktmonPacket.PktGroupId), (PBYTE)&PktmonPacket.PktGroupId);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty Pktmon/PktGroupId failed with %u\n", Err);
+        return;
+    }
+    
+    Desc.PropertyName = (unsigned long long) PktmonPropertyPacketType;
+    Desc.ArrayIndex = ULONG_MAX;
+    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(PacketType), (PBYTE)&PacketType);
+    if (Err != NO_ERROR) {
+        printf("TdhGetProperty Pktmon/PacketType failed with %u\n", Err);
+        return;
+    }
+
+    switch (PacketType) {
+        case PKTMONPAYLOADTYPE_ETHERNET:
+            PktmonPacket.Type = PCAPNG_LINKTYPE_ETHERNET;
+            break;
+        case PKTMONPAYLOADTYPE_WIFI:
+            PktmonPacket.Type = PCAPNG_LINKTYPE_IEEE802_11;
+            break;
+        case PKTMONPAYLOADTYPE_IP:
+            PktmonPacket.Type = PCAPNG_LINKTYPE_RAW;
+            break;
+        default:
+            printf("Unknown Pktmon packet type %ld\n", PacketType);
+            return;
+        }
+}
+
+wchar_t* ReplaceEventMessageToken(const wchar_t* str, const wchar_t* token, const wchar_t* replacement) {
+    size_t strLen = wcslen(str);
+    size_t tokenLen = wcslen(token);
+    size_t replacementLen = wcslen(replacement);
+
+    size_t NewStrLen = strLen + (replacementLen - tokenLen) + 1; 
+
+    wchar_t* newStr = (wchar_t*)malloc(NewStrLen * sizeof(wchar_t));
+    if (!newStr) {
+        fprintf(stderr, "Memory allocation failed\n");
+        return NULL;
+    }
+
+    const wchar_t* newStrPos = NULL;
+
+    newStrPos = wcsstr(str, token);
+
+    if (newStrPos == NULL) {
+        free(newStr);
+        return NULL;
+    }
+    wcsncpy_s(newStr, NewStrLen, str, newStrPos - str);
+    wcscat_s(newStr, NewStrLen, replacement);
+    wcscat_s(newStr, NewStrLen, newStrPos + tokenLen);
+
+    return newStr;
+}
+
+wchar_t* GetFormattedProperty(PEVENT_RECORD ev, PTRACE_EVENT_INFO pTei, unsigned long propIndex, unsigned long PropSize, PBYTE prop) {
+    ULONG BufferSize = 1024;
+    USHORT BufferSizeUsed = 0;
+    wchar_t* output = malloc(BufferSize);
+
+    if (output == NULL) {
+        fprintf(stderr, "Memory allocation failed\n");
+        return NULL;
+    }
+
+    EVENT_PROPERTY_INFO epi = pTei->EventPropertyInfoArray[propIndex];
+
+    PEVENT_MAP_INFO pMapInfo = NULL;
+
+    if (epi.nonStructType.MapNameOffset != 0)
+    {
+        switch (epi.nonStructType.InType)
+        {
+        case TDH_INTYPE_UINT8:
+        case TDH_INTYPE_UINT16:
+        case TDH_INTYPE_UINT32:
+        case TDH_INTYPE_HEXINT32:
+            ULONG cbBuffer = 0;
+            ULONG status = TdhGetEventMapInformation(
+                ev,
+                (PWSTR)((PBYTE)pTei + epi.nonStructType.MapNameOffset),
+                NULL,
+                &cbBuffer);
+
+            pMapInfo = (PEVENT_MAP_INFO) malloc(cbBuffer);
+            if (pMapInfo == NULL) {
+                fprintf(stderr, "Memory allocation for MapInfo failed\n");
+                return NULL;
+            }
+
+            status = TdhGetEventMapInformation(
+                ev,
+                (PWSTR)((PBYTE)pTei + epi.nonStructType.MapNameOffset),
+                pMapInfo,
+                &cbBuffer);
+
+            if (status == ERROR_INSUFFICIENT_BUFFER)
+            {
+                wprintf(L"Insufficient buffer\n");
+                free(pMapInfo);
+                pMapInfo = NULL;
+            }
+        }
+    }
+
+    TDHSTATUS status = TdhFormatProperty(pTei,
+        pMapInfo,
+        ev->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER ? 4 : ev->EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER ? 8 : sizeof(void*),
+        epi.nonStructType.InType,
+        epi.nonStructType.OutType == TDH_OUTTYPE_NOPRINT ? TDH_OUTTYPE_NULL : epi.nonStructType.OutType,
+        epi.length,
+        (USHORT) PropSize,
+        prop,
+        &BufferSize,
+        output,
+        &BufferSizeUsed);
+
+    free(pMapInfo);
+
+    if (status != ERROR_SUCCESS) {
+        return NULL;
+    }
+
+    return output;
+}
+
+void ParseProviderEvent(PEVENT_RECORD ev)
+{
+    int Err;
+    PROPERTY_DATA_DESCRIPTOR Desc;
+    ULARGE_INTEGER TimeStamp;
+
+    PTRACE_EVENT_INFO tei = NULL;
+    unsigned long teisize = 0;
+    const wchar_t* ProviderName = L"";
+    wchar_t* Message = NULL;
+    wchar_t* NewMessage = NULL;
+
+    TDHSTATUS s = TdhGetEventInformation(ev, 0, NULL, tei, &teisize);
+    if (s == ERROR_INSUFFICIENT_BUFFER)
+    {
+        tei = malloc(teisize);
+        if (!tei) {
+            fprintf(stderr, "Memory allocation for TraceEventInfo failed\n");
+            return;
+        }
+
+        s = TdhGetEventInformation(ev, 0, NULL, tei, &teisize);
+
+        if (tei->ProviderNameOffset != 0)
+        {
+            ProviderName = (const wchar_t*)((PBYTE)(tei) + tei->ProviderNameOffset);
+        }
+
+        if (tei->EventMessageOffset != 0)
+        {
+            wchar_t tok[256];
+            size_t MessageLen = wcslen((const wchar_t*)((PBYTE)(tei) + tei->EventMessageOffset)) + 1;
+            Message = (wchar_t*) malloc(MessageLen * sizeof(wchar_t));
+            if (Message == NULL) {
+                fprintf(stderr, "Memory allocation for Event Message failed\n");
+                return;
+            }
+
+            wcscpy_s(Message, MessageLen, (const wchar_t*)((PBYTE)(tei) + tei->EventMessageOffset));
+
+            unsigned long properties = tei->PropertyCount;
+
+            for (int i = properties; i > 0; i--) {
+                wsprintf(tok, L"%%%d", i);
+
+                Desc.PropertyName = (ULONGLONG)((PBYTE)(tei) + tei->EventPropertyInfoArray[i-1].NameOffset);
+                Desc.ArrayIndex = ULONG_MAX;
+
+                unsigned long PropSize = 0;
+
+                (void)TdhGetPropertySize(ev, 0, NULL, 1, &Desc, &PropSize);
+
+                if (PropSize > 0) {
+                    void *prop = malloc(PropSize);
+                    if (prop == NULL) {
+                        printf("out of memory\n");
+                        exit(1);
+                    }
+                    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, PropSize, (PBYTE)prop);
+                    if (Err != NO_ERROR) {
+                        printf("TdhGetProperty %lu size %lu failed with %u\n", i, PropSize , Err);
+                        free(prop);
+                        free(tei);
+                        return;
+                    }
+
+                    const wchar_t* value = GetFormattedProperty(ev, tei, i-1, PropSize, prop);
+                    NewMessage = ReplaceEventMessageToken(Message, (const wchar_t*) tok, value == NULL ? L"unknown" : value);
+                    if (NewMessage != NULL) { 
+                        free(Message);
+                        Message = NewMessage;
+                    }
+                    free(prop);
+                }
+            }
+        } else {
+            Message = malloc(sizeof(wchar_t));
+            if (!Message) {
+                printf("out of memory\n");
+                exit(1);
+            }
+            wcscpy_s(Message, 1, L"");
+        }
+
+        TimeStamp.QuadPart = (ev->EventHeader.TimeStamp.QuadPart / 10) - 11644473600000000ll;
+
+        const wchar_t* format = L"__REALTIME_TIMESTAMP=%I64u\n_COMM=%ls\nMESSAGE=%ls\n";
+        wchar_t* body = malloc((wcslen(format) + wcslen(ProviderName) + wcslen(Message) + 256) * sizeof(WCHAR));  //timestamp + \0 should never exceed 256.
+
+        if (!body) {
+            fprintf(stderr, "Memory allocation for Message body failed\n");
+            return;
+        }
+
+        wsprintf(body, format, 
+            TimeStamp.QuadPart, 
+            ProviderName,
+            Message);
+
+        PcapNgWriteSystemdJournal(OutFile, body);
+
+        free(body);
+        free(Message);
+        free(tei);
+    }
+}
+
 void WINAPI EventCallback(PEVENT_RECORD ev)
 {
     int Err;
-    unsigned long LowerIfIndex;
-
+    unsigned long LowerIfIndex = NET_IFINDEX_UNSPECIFIED;
     struct INTERFACE* Iface;
     unsigned long FragLength;
     PROPERTY_DATA_DESCRIPTOR Desc;
@@ -505,48 +1877,118 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
     PETHERNET_HEADER EthHdr;
     PIPV4_HEADER Ipv4Hdr;
     PIPV6_HEADER Ipv6Hdr;
+    unsigned long long PktGroupId = 0;
 
-    if (!IsEqualGUID(&ev->EventHeader.ProviderId, &NdisCapId) ||
-        (ev->EventHeader.EventDescriptor.Id != tidPacketFragment &&
-         ev->EventHeader.EventDescriptor.Id != tidPacketMetadata &&
-         ev->EventHeader.EventDescriptor.Id != tidVMSwitchPacketFragment)) {
+    BOOLEAN IsNdisCapEvent = IsEqualGUID(&ev->EventHeader.ProviderId, &NdisCapId) &&
+        (ev->EventHeader.EventDescriptor.Id == tidPacketFragment ||
+         ev->EventHeader.EventDescriptor.Id == tidPacketMetadata ||
+         ev->EventHeader.EventDescriptor.Id == tidVMSwitchPacketFragment);
+
+    BOOLEAN IsRasEvent = IsEqualGUID(&ev->EventHeader.ProviderId, &RasNdisWanCapId) &&
+        (ev->EventHeader.EventDescriptor.Id == tidRRasNdisWanSendPckts ||
+         ev->EventHeader.EventDescriptor.Id == tidRRasNdisWanRcvPckts);
+
+    BOOLEAN IsPktmonEvent = IsEqualGUID(&ev->EventHeader.ProviderId, &PktMonId) && 
+        (ev->EventHeader.EventDescriptor.Id == tidPktmonComponentDesc ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentIPv4Addr ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentIPv6Addr ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentHWAddr ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentProperty ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentDropCounters ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentFlowCounters ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentEtherType ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentVMSwitchName ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonComponentGuid ||
+            // ev->EventHeader.EventDescriptor.Id == tidPktmonPacketFilter ||  //Skip this one so it gets logged as a Journal Entry
+            ev->EventHeader.EventDescriptor.Id == tidPktmonPacket ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonPacketDrop);
+
+    if (!IsNdisCapEvent && !IsRasEvent && !IsPktmonEvent) {
+        if (Pass2 && ev->EventHeader.EventDescriptor.Id > 0) {
+             ParseProviderEvent(ev);
+        }
         return;
     }
 
-    CurrentPacketIsVMSwitchPacketFragment = (ev->EventHeader.EventDescriptor.Id == tidVMSwitchPacketFragment);
-    if (CurrentPacketIsVMSwitchPacketFragment) {
-        ParseVmSwitchPacketFragment(ev);
-    }
+    CurrentPacketIsVMSwitch = IsNdisCapEvent && (ev->EventHeader.EventDescriptor.Id == tidVMSwitchPacketFragment);
+    CurrentPacketIsRas = IsRasEvent;
+    CurrentPacketIsPktmon = IsPktmonEvent;
 
-    Desc.PropertyName = (unsigned long long)L"LowerIfIndex";
-    Desc.ArrayIndex = ULONG_MAX;
-    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(LowerIfIndex), (PBYTE)&LowerIfIndex);
-    if (Err != NO_ERROR) {
-        printf("TdhGetProperty LowerIfIndex failed with %u\n", Err);
-        return;
+    // NB: LowerIfIndex and MiniportIfIndex are not applicable for Ras captures,
+    // so for Ras packets we use NET_IFINDEX_UNSPECIFIED.
+
+    if (CurrentPacketIsRas) {
+        Type = PCAPNG_LINKTYPE_ETHERNET;
+        ParseRasNdisWanPacketFragment(ev);
+    } else if (CurrentPacketIsPktmon) {
+        if (!Pass2) { //PASS 1 - Interface discovery
+            if (ev->EventHeader.EventDescriptor.Id == tidPktmonComponentDesc) {
+                ParsePktmonComponent(ev);
+                return;
+            }
+            if (ev->EventHeader.EventDescriptor.Id == tidPktmonComponentIPv4Addr) {
+                ParsePktmonComponentIPv4Address(ev);
+                return;
+            }
+            if (ev->EventHeader.EventDescriptor.Id == tidPktmonComponentIPv6Addr) {
+                ParsePktmonComponentIPv6Address(ev);
+                return;
+            }
+            if (ev->EventHeader.EventDescriptor.Id == tidPktmonComponentHWAddr) {
+                ParsePktmonComponentMacAddress(ev);
+                return;
+            }
+        } 
+        
+        if (ev->EventHeader.EventDescriptor.Id == tidPktmonPacket ||
+            ev->EventHeader.EventDescriptor.Id == tidPktmonPacketDrop) {
+            ParsePktmonPacketFragment(ev);
+
+            LowerIfIndex = PktmonPacket.ComponentId;
+            PktGroupId = PktmonPacket.PktGroupId;
+            Type = PktmonPacket.Type;
+        } else {
+            return;
+        }
+    } else {
+        if (!!(ev->EventHeader.EventDescriptor.Keyword & KW_MEDIA_NATIVE_802_11)) {
+            Type = PCAPNG_LINKTYPE_IEEE802_11;
+        } else if (!!(ev->EventHeader.EventDescriptor.Keyword & KW_MEDIA_WIRELESS_WAN)) {
+            Type = PCAPNG_LINKTYPE_RAW;
+        } else {
+            Type = PCAPNG_LINKTYPE_ETHERNET;
+        }
+
+        if (CurrentPacketIsVMSwitch) {
+            ParseVmSwitchPacketFragment(ev);
+        }
+
+        Desc.PropertyName = (unsigned long long)L"LowerIfIndex";
+        Desc.ArrayIndex = ULONG_MAX;
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(LowerIfIndex), (PBYTE)&LowerIfIndex);
+        if (Err != NO_ERROR) {
+            printf("TdhGetProperty LowerIfIndex failed with %u\n", Err);
+            return;
+        }
     }
 
     Iface = GetInterface(LowerIfIndex);
 
-    if (!!(ev->EventHeader.EventDescriptor.Keyword & KW_MEDIA_NATIVE_802_11)) {
-        Type = PCAPNG_LINKTYPE_IEEE802_11;
-    } else if (!!(ev->EventHeader.EventDescriptor.Keyword & KW_MEDIA_WIRELESS_WAN)) {
-        Type = PCAPNG_LINKTYPE_RAW;
-    } else {
-        Type = PCAPNG_LINKTYPE_ETHERNET;
-    }
-
     if (!Pass2) {
         // Record the IfIndex if it's a new one.
         if (Iface == NULL) {
-            unsigned long MiniportIfIndex;
-            Desc.PropertyName = (unsigned long long)L"MiniportIfIndex";
-            Desc.ArrayIndex = ULONG_MAX;
-            Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(MiniportIfIndex), (PBYTE)&MiniportIfIndex);
-            if (Err != NO_ERROR) {
-                printf("TdhGetProperty MiniportIfIndex failed with %u\n", Err);
-                return;
+            unsigned long MiniportIfIndex = NET_IFINDEX_UNSPECIFIED;
+
+            if (!CurrentPacketIsRas && !CurrentPacketIsPktmon) {
+                Desc.PropertyName = (unsigned long long)L"MiniportIfIndex";
+                Desc.ArrayIndex = ULONG_MAX;
+                Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(MiniportIfIndex), (PBYTE)&MiniportIfIndex);
+                if (Err != NO_ERROR) {
+                    printf("TdhGetProperty MiniportIfIndex failed with %u\n", Err);
+                    return;
+                }
             }
+
             AddInterface(
                 ev,
                 LowerIfIndex,
@@ -557,7 +1999,7 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
             printf("WARNING: inconsistent media type in packet events!\n");
         }
         return;
-    }
+    } 
 
     if (Iface == NULL) {
         // We generated the list of interfaces directly from the
@@ -567,7 +2009,7 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
     }
 
     // Save off Ndis/Wlan metadata to be added to the next packet
-    if (ev->EventHeader.EventDescriptor.Id == tidPacketMetadata) {
+    if (IsNdisCapEvent && ev->EventHeader.EventDescriptor.Id == tidPacketMetadata) {
         unsigned long MetadataLength = 0;
         Desc.PropertyName = (unsigned long long)L"MetadataSize";
         Desc.ArrayIndex = ULONG_MAX;
@@ -601,26 +2043,51 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
     // but required due to the way ndiscap puts packet contents in
     // multiple adjacent properties (which happen to be contiguous in
     // memory).
+    if (IsPktmonEvent && 
+        (ev->EventHeader.EventDescriptor.Id == tidPktmonPacket || 
+         ev->EventHeader.EventDescriptor.Id == tidPktmonPacketDrop)) {
+        FragLength = 0;
+        Desc.PropertyName = (unsigned long long) PktmonPropertyLoggedPayloadSize;
+        Desc.ArrayIndex = ULONG_MAX;
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(FragLength), (PBYTE)&FragLength);
+        if (Err != NO_ERROR) {
+            printf("TdhGetProperty LoggedPayloadSize failed with %u\n", Err);
+            return;
+        }
 
-    Desc.PropertyName = (unsigned long long)L"FragmentSize";
-    Desc.ArrayIndex = ULONG_MAX;
-    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(FragLength), (PBYTE)&FragLength);
-    if (Err != NO_ERROR) {
-        printf("TdhGetProperty FragmentSize failed with %u\n", Err);
-        return;
-    }
+        if (FragLength > RTL_NUMBER_OF(AuxFragBuf) - AuxFragBufOffset) {
+            printf("Packet too large (size = %u (%u + %u)) and skipped\n", AuxFragBufOffset + FragLength, AuxFragBufOffset, FragLength);
+            return;
+        }
 
-    if (FragLength > RTL_NUMBER_OF(AuxFragBuf) - AuxFragBufOffset) {
-        printf("Packet too large (size = %u) and skipped\n", AuxFragBufOffset + FragLength);
-        return;
-    }
+        Desc.PropertyName = (unsigned long long) PktmonPropertyPayload;
+        Desc.ArrayIndex = ULONG_MAX;
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, FragLength, (PBYTE)(AuxFragBuf));
+        if (Err != NO_ERROR) {
+            printf("TdhGetProperty Payload failed with %u\n", Err);
+            return;
+        }            
+    } else {
+        Desc.PropertyName = (unsigned long long)L"FragmentSize";
+        Desc.ArrayIndex = ULONG_MAX;
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(FragLength), (PBYTE)&FragLength);
+        if (Err != NO_ERROR) {
+            printf("TdhGetProperty FragmentSize failed with %u\n", Err);
+            return;
+        }
 
-    Desc.PropertyName = (unsigned long long)L"Fragment";
-    Desc.ArrayIndex = ULONG_MAX;
-    Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, FragLength, (PBYTE)(AuxFragBuf + AuxFragBufOffset));
-    if (Err != NO_ERROR) {
-        printf("TdhGetProperty Fragment failed with %u\n", Err);
-        return;
+        if (FragLength > RTL_NUMBER_OF(AuxFragBuf) - AuxFragBufOffset) {
+            printf("Packet too large (size = %u) and skipped\n", AuxFragBufOffset + FragLength);
+            return;
+        }
+
+        Desc.PropertyName = (unsigned long long)L"Fragment";
+        Desc.ArrayIndex = ULONG_MAX;
+        Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, FragLength, (PBYTE)(AuxFragBuf + AuxFragBufOffset));
+        if (Err != NO_ERROR) {
+            printf("TdhGetProperty Fragment failed with %u\n", Err);
+            return;
+        }
     }
 
     // 100ns since 1/1/1601 -> usec since 1/1/1970.
@@ -640,9 +2107,11 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
     //
     // NB: Starting with Windows 8.1, only single-event packets are traced.
     // This logic is here to support packet captures from older systems.
+    //
+    // NB: This logic does not apply to events generated by Microsoft-Windows-Ras-NdisWanPacketCapture
+    // which don't use KW_PACKET_START and KW_PACKET_END keywords
 
-    if (!!(ev->EventHeader.EventDescriptor.Keyword & KW_PACKET_END)) {
-
+    if (!!(ev->EventHeader.EventDescriptor.Keyword & KW_PACKET_END) || CurrentPacketIsRas || CurrentPacketIsPktmon) {
         if (ev->EventHeader.EventDescriptor.Keyword & KW_MEDIA_NATIVE_802_11 &&
             AuxFragBuf[1] & 0x40) {
             // Clear Protected bit in the case of 802.11
@@ -656,13 +2125,14 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
         char Comment[COMMENT_MAX_SIZE] = { 0 };
         size_t CommentLength = 0;
 
-        if (AddWlanMetadata) {
+        if (IsNdisCapEvent && AddWlanMetadata) {
             if (PacketMetadata.uPhyId > DOT11_PHY_TYPE_NAMES_MAX) {
                 PacketMetadata.uPhyId = 0; // Set to unknown if outside known bounds.
             }
 
-            Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d Packet Metadata: ReceiveFlags:0x%x, PhyType:%s, CenterCh:%u, NumMPDUsReceived:%u, RSSI:%d, DataRate:%u",
+            Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d TID=%d Packet Metadata: ReceiveFlags:0x%x, PhyType:%s, CenterCh:%u, NumMPDUsReceived:%u, RSSI:%d, DataRate:%u",
                 ev->EventHeader.ProcessId,
+                ev->EventHeader.ThreadId,
                 PacketMetadata.uReceiveFlags,
                 DOT11_PHY_TYPE_NAMES[PacketMetadata.uPhyId],
                 PacketMetadata.uChCenterFrequency,
@@ -672,10 +2142,11 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
 
             AddWlanMetadata = FALSE;
             memset(&PacketMetadata, 0, sizeof(DOT11_EXTSTA_RECV_CONTEXT));
-        } else if (CurrentPacketIsVMSwitchPacketFragment) {
+        } else if (CurrentPacketIsVMSwitch) {
             if (VMSwitchPacketFragment.DestinationCount > 0) {
-                Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d VlanId=%d SrcPortId=%d SrcNicType=%s SrcNicName=%s SrcPortName=%s DstNicCount=%d HashValue=%08lx",
+                Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d TID=%d VlanId=%d SrcPortId=%d SrcNicType=%s SrcNicName=%s SrcPortName=%s DstNicCount=%d HashValue=%08lx",
                     ev->EventHeader.ProcessId,
+                    ev->EventHeader.ThreadId,
                     Iface->VlanId,
                     Iface->VMNic.SourcePortId,
                     Iface->VMNic.SourceNicType,
@@ -685,8 +2156,9 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
                     VMSwitchPacketFragment.RssHashValue
                 );
             } else {
-                Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d VlanId=%d SrcPortId=%d SrcNicType=%s SrcNicName=%s SrcPortName=%s HashValue=%08lx",
+                Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d TID=%d VlanId=%d SrcPortId=%d SrcNicType=%s SrcNicName=%s SrcPortName=%s HashValue=%08lx",
                     ev->EventHeader.ProcessId,
+                    ev->EventHeader.ThreadId,
                     Iface->VlanId,
                     Iface->VMNic.SourcePortId,
                     Iface->VMNic.SourceNicType,
@@ -695,8 +2167,10 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
                     VMSwitchPacketFragment.RssHashValue
                 );
             }
-        } else {
-            Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d", ev->EventHeader.ProcessId);
+        } else if (CurrentPacketIsRas) {
+            Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d TID=%d RoutingDomainId=%s Username=%s", ev->EventHeader.ProcessId, ev->EventHeader.ThreadId, Iface->Ras.RoutingDomainID, Iface->Ras.Username);
+        } else if (!CurrentPacketIsPktmon) {
+            Err = StringCchPrintfA(Comment, COMMENT_MAX_SIZE, "PID=%d TID=%d", ev->EventHeader.ProcessId, ev->EventHeader.ThreadId);
         }
 
         if (Err != NO_ERROR) {
@@ -713,32 +2187,45 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
 
         TotalFragmentLength = AuxFragBufOffset + FragLength;
 
-        // Parse the packet to see if it's truncated. If so, try to recover the original length.
-        if (Type == PCAPNG_LINKTYPE_ETHERNET) {
-            if (TotalFragmentLength >= sizeof(ETHERNET_HEADER)) {
-                EthHdr = (PETHERNET_HEADER)AuxFragBuf;
-                if (ntohs(EthHdr->Type) == ETHERNET_TYPE_IPV4 &&
-                    TotalFragmentLength >= sizeof(IPV4_HEADER) + sizeof(ETHERNET_HEADER)) {
-                    Ipv4Hdr = (PIPV4_HEADER)(EthHdr + 1);
-                    InferredOriginalFragmentLength = ntohs(Ipv4Hdr->TotalLength) + sizeof(ETHERNET_HEADER);
-                } else if (ntohs(EthHdr->Type) == ETHERNET_TYPE_IPV6 &&
-                           TotalFragmentLength >= sizeof(IPV6_HEADER) + sizeof(ETHERNET_HEADER)) {
-                    Ipv6Hdr = (PIPV6_HEADER)(EthHdr + 1);
-                    InferredOriginalFragmentLength = ntohs(Ipv6Hdr->PayloadLength) + sizeof(IPV6_HEADER) + sizeof(ETHERNET_HEADER);
+        if (IsPktmonEvent && 
+            (ev->EventHeader.EventDescriptor.Id == tidPktmonPacket || 
+             ev->EventHeader.EventDescriptor.Id == tidPktmonPacketDrop)) {
+            InferredOriginalFragmentLength = 0;
+            Desc.PropertyName = (unsigned long long)L"OriginalPayloadSize";
+            Desc.ArrayIndex = ULONG_MAX;
+            Err = TdhGetProperty(ev, 0, NULL, 1, &Desc, sizeof(InferredOriginalFragmentLength), (PBYTE)&InferredOriginalFragmentLength);
+            if (Err != NO_ERROR) {
+                printf("TdhGetProperty OriginalPayloadSize failed with %u\n", Err);
+                InferredOriginalFragmentLength = TotalFragmentLength;
+            }
+        } else {
+            // Parse the packet to see if it's truncated. If so, try to recover the original length.
+            if (Type == PCAPNG_LINKTYPE_ETHERNET) {
+                if (TotalFragmentLength >= sizeof(ETHERNET_HEADER)) {
+                    EthHdr = (PETHERNET_HEADER)AuxFragBuf;
+                    if (ntohs(EthHdr->Type) == ETHERNET_TYPE_IPV4 &&
+                        TotalFragmentLength >= sizeof(IPV4_HEADER) + sizeof(ETHERNET_HEADER)) {
+                        Ipv4Hdr = (PIPV4_HEADER)(EthHdr + 1);
+                        InferredOriginalFragmentLength = ntohs(Ipv4Hdr->TotalLength) + sizeof(ETHERNET_HEADER);
+                    } else if (ntohs(EthHdr->Type) == ETHERNET_TYPE_IPV6 &&
+                        TotalFragmentLength >= sizeof(IPV6_HEADER) + sizeof(ETHERNET_HEADER)) {
+                        Ipv6Hdr = (PIPV6_HEADER)(EthHdr + 1);
+                        InferredOriginalFragmentLength = ntohs(Ipv6Hdr->PayloadLength) + sizeof(IPV6_HEADER) + sizeof(ETHERNET_HEADER);
+                    }
+                }
+            } else if (Type == PCAPNG_LINKTYPE_RAW) {
+                // Raw frames begins with an IPv4/6 header.
+                if (TotalFragmentLength >= sizeof(IPV4_HEADER)) {
+                    Ipv4Hdr = (PIPV4_HEADER)AuxFragBuf;
+                    if (Ipv4Hdr->Version == 4) {
+                        InferredOriginalFragmentLength = ntohs(Ipv4Hdr->TotalLength) + sizeof(ETHERNET_HEADER);
+                    } else if (Ipv4Hdr->Version == 6) {
+                        Ipv6Hdr = (PIPV6_HEADER)(AuxFragBuf);
+                        InferredOriginalFragmentLength = ntohs(Ipv6Hdr->PayloadLength) + sizeof(IPV6_HEADER) + sizeof(ETHERNET_HEADER);
+                    }
                 }
             }
-        } else if (Type == PCAPNG_LINKTYPE_RAW) {
-            // Raw frames begins with an IPv4/6 header.
-            if (TotalFragmentLength >= sizeof(IPV4_HEADER)) {
-                Ipv4Hdr = (PIPV4_HEADER)AuxFragBuf;
-                if (Ipv4Hdr->Version == 4) {
-                    InferredOriginalFragmentLength = ntohs(Ipv4Hdr->TotalLength) + sizeof(ETHERNET_HEADER);
-                } else if (Ipv4Hdr->Version == 6) {
-                    Ipv6Hdr = (PIPV6_HEADER)(AuxFragBuf);
-                    InferredOriginalFragmentLength = ntohs(Ipv6Hdr->PayloadLength) + sizeof(IPV6_HEADER) + sizeof(ETHERNET_HEADER);
-                }
-            }
-        }
+        }    
 
         PcapNgWriteEnhancedPacket(
             OutFile,
@@ -751,13 +2238,73 @@ void WINAPI EventCallback(PEVENT_RECORD ev)
             TimeStamp.HighPart,
             TimeStamp.LowPart,
             CommentLength > 0 ? (char*)&Comment : NULL,
-            (unsigned short)CommentLength);
+            (unsigned short)CommentLength,
+            ev->EventHeader.ProcessId,
+            ev->EventHeader.ThreadId,
+            PktGroupId,
+            ev->EventHeader.EventDescriptor.Id == tidPktmonPacketDrop ? PCAPNG_VERDICT_XDP_DROP : 0); 
 
         AuxFragBufOffset = 0;
         NumFramesConverted++;
     } else {
         AuxFragBufOffset += FragLength;
     }
+}
+
+int GetDefaultOutFileName(const wchar_t* InFilePath, wchar_t** DefaultOutFilePath)
+{
+    const size_t OutFileExtensionLength = ARRAYSIZE(DEFAULT_OUT_FILE_EXTENSION); // Character count of file extension including null terminator.
+    int Err = NO_ERROR;
+    size_t ResultBufferCapacity = 0;
+    wchar_t* ResultBuffer = NULL;
+    wchar_t* InFileExtensionStart = NULL;
+    size_t LengthWithoutExtension = 0;
+
+    *DefaultOutFilePath = NULL;
+
+    // Determine the length of the input file's path without its extension.
+    InFileExtensionStart = wcsrchr(InFilePath, L'.');
+    if (InFileExtensionStart != NULL) {
+        LengthWithoutExtension = InFileExtensionStart - InFilePath;
+    } else {
+        LengthWithoutExtension = wcslen(InFilePath);
+    }
+
+    ResultBufferCapacity = LengthWithoutExtension + OutFileExtensionLength;
+
+    // Allocate the output buffer.
+    ResultBuffer = malloc(ResultBufferCapacity * sizeof(ResultBuffer[0]));
+    if (ResultBuffer == NULL) {
+        Err = ERROR_NOT_ENOUGH_MEMORY;
+        goto Done;
+    }
+
+    // Copy input path without extension to output buffer.
+    Err = wcsncpy_s(ResultBuffer, ResultBufferCapacity, InFilePath, LengthWithoutExtension);
+    if (Err != NO_ERROR) {
+        printf("Copying input filename to buffer failed with %u\n", Err);
+        goto Done;
+    }
+
+    // Copy file extension to output buffer.
+    Err = wcscpy_s(ResultBuffer + LengthWithoutExtension,
+                   ResultBufferCapacity - LengthWithoutExtension,
+                   DEFAULT_OUT_FILE_EXTENSION);
+    if (Err != NO_ERROR) {
+        printf("Copying output file extension to buffer failed with %u\n", Err);
+        goto Done;
+    }
+
+    *DefaultOutFilePath = ResultBuffer;
+    ResultBuffer = NULL;
+
+Done:
+    if (ResultBuffer != NULL) {
+        free(ResultBuffer);
+        ResultBuffer = NULL;
+    }
+
+    return Err;
 }
 
 int __cdecl wmain(int argc, wchar_t** argv)
@@ -767,6 +2314,7 @@ int __cdecl wmain(int argc, wchar_t** argv)
     TRACEHANDLE TraceHandle;
     wchar_t* InFileName;
     wchar_t* OutFileName;
+    wchar_t* DefaultOutFileName = NULL;
 
     if (argc == 2 &&
         (!wcscmp(argv[1], L"-v") ||
@@ -775,20 +2323,32 @@ int __cdecl wmain(int argc, wchar_t** argv)
         return 0;
     }
 
-    if (argc != 3) {
+    if (argc == 2) {
+        Err = GetDefaultOutFileName(argv[1], &DefaultOutFileName);
+        if (Err != NO_ERROR) {
+            printf("Creation of output filename failed with %u\n", Err);
+            goto Done;
+        }
+
+        OutFileName = DefaultOutFileName;
+    } else if (argc == 3) {
+        OutFileName = argv[2];
+    } else {
         printf(USAGE);
         return ERROR_INVALID_PARAMETER;
     }
-    InFileName = argv[1];
-    OutFileName = argv[2];
 
-    OutFile = CreateFile(OutFileName, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+    InFileName = argv[1];
+
+    OutFile = CreateFile(OutFileName, GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, NULL);
     if (OutFile == INVALID_HANDLE_VALUE) {
         Err = GetLastError();
         printf("CreateFile called on %ws failed with %u\n", OutFileName, Err);
         if (Err == ERROR_SHARING_VIOLATION) {
             printf("The file appears to be open already.\n");
+        } else if (Err == ERROR_PATH_NOT_FOUND) {
+            printf("The output file path may be too long.\n");
         }
         goto Done;
     }
@@ -830,15 +2390,41 @@ int __cdecl wmain(int argc, wchar_t** argv)
         goto Done;
     }
 
-    if (NumFramesConverted == 0) {
-        printf("Input ETL file does not contain a packet capture.\n");
+    if (!FlushBufferBytes(OutFile)) {
+        Err = GetLastError();
+        printf("WriteFile failed with %u\n", Err);
+        goto Done;
+    }
+
+    if (NumFramesConverted == 0) { 
+        printf("Input ETL file does not contain an ndiscap packet capture.\n");
+
+        // Check if user is mistakenly trying to use this tool to convert
+        // a pktmon pcap, so we can give them some advice.
+        CloseTrace(TraceHandle);
+
+        // Mark the output file to be deleted once we close its handle.
+        FILE_DISPOSITION_INFO FdInfo = {TRUE};
+        if (!SetFileInformationByHandle(OutFile, FileDispositionInfo, &FdInfo, sizeof(FILE_DISPOSITION_INFO))) {
+            Err = GetLastError();
+            printf("SetFileInformationByHandle failed with %d\n", Err);
+            goto Done;
+        }
+
     } else {
-        printf("Converted %llu frames\n", NumFramesConverted);
+        printf("Wrote %llu frames to %ws\n", NumFramesConverted, OutFileName);
     }
 
 Done:
     if (OutFile != INVALID_HANDLE_VALUE) {
         CloseHandle(OutFile);
     }
+
+    if (DefaultOutFileName != NULL) {
+        free(DefaultOutFileName);
+        DefaultOutFileName = NULL;
+        OutFileName = NULL;
+    }
+
     return Err;
 }
